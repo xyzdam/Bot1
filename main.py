@@ -1,8 +1,10 @@
-
 import os
 import re
 import asyncio
 import logging
+import sqlite3
+from datetime import datetime, timezone
+from contextlib import contextmanager
 
 import discord
 from dotenv import load_dotenv
@@ -17,7 +19,6 @@ load_dotenv()
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 
-# Mendukung dua nama Environment Variable
 GEMINI_KEY = (
     os.getenv("GEMINI_API_KEY", "").strip()
     or os.getenv("GEMINI_KEY", "").strip()
@@ -29,6 +30,12 @@ MAX_HISTORY = 10
 MAX_OUTPUT = 500
 REQUEST_TIMEOUT = 40
 MAX_RETRIES = 2
+
+DB_PATH = os.getenv("DB_PATH", "hana_memory.db")
+BACKUP_PATH = os.getenv(
+    "DB_BACKUP_PATH",
+    DB_PATH + ".backup"
+)
 
 # ==========================================
 # VALIDATION
@@ -159,6 +166,290 @@ Jadilah natural. Jangan terdengar seperti robot.
 """
 
 # ==========================================
+# SQLITE DATABASE
+# ==========================================
+
+db_lock = asyncio.Lock()
+
+
+@contextmanager
+def koneksi_db():
+
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA busy_timeout = 30000")
+
+    try:
+        yield conn
+        conn.commit()
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()
+
+
+def init_database():
+
+    folder = os.path.dirname(os.path.abspath(DB_PATH))
+    os.makedirs(folder, exist_ok=True)
+
+    with koneksi_db() as conn:
+
+        conn.execute("PRAGMA journal_mode = WAL")
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_user_messages
+            ON messages(user_id, id)
+        """)
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_session_messages
+            ON messages(user_id, channel_id, id)
+        """)
+
+        try:
+
+            conn.execute("""
+                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts
+                USING fts5(
+                    content,
+                    user_id UNINDEXED,
+                    message_id UNINDEXED,
+                    tokenize='unicode61'
+                )
+            """)
+
+            logger.info("Full-text search aktif.")
+
+        except sqlite3.OperationalError:
+
+            logger.warning(
+                "FTS5 tidak tersedia. Menggunakan LIKE."
+            )
+
+
+def simpan_pesan(user_id, channel_id, role, content):
+
+    waktu = datetime.now(timezone.utc).isoformat()
+
+    with koneksi_db() as conn:
+
+        cursor = conn.execute("""
+            INSERT INTO messages (
+                user_id,
+                channel_id,
+                role,
+                content,
+                created_at
+            )
+            VALUES (?, ?, ?, ?, ?)
+        """, (
+            str(user_id),
+            str(channel_id),
+            role,
+            content,
+            waktu
+        ))
+
+        message_id = cursor.lastrowid
+
+        try:
+
+            conn.execute("""
+                INSERT INTO messages_fts (
+                    content,
+                    user_id,
+                    message_id
+                )
+                VALUES (?, ?, ?)
+            """, (
+                content,
+                str(user_id),
+                str(message_id)
+            ))
+
+        except sqlite3.OperationalError:
+            pass
+
+    return message_id
+
+
+def hapus_pesan(message_id):
+
+    with koneksi_db() as conn:
+
+        conn.execute(
+            "DELETE FROM messages WHERE id = ?",
+            (message_id,)
+        )
+
+        try:
+
+            conn.execute(
+                "DELETE FROM messages_fts WHERE message_id = ?",
+                (str(message_id),)
+            )
+
+        except sqlite3.OperationalError:
+            pass
+
+
+def ambil_riwayat(user_id, channel_id):
+
+    with koneksi_db() as conn:
+
+        rows = conn.execute("""
+            SELECT id, role, content
+            FROM messages
+            WHERE user_id = ?
+            AND channel_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+        """, (
+            str(user_id),
+            str(channel_id),
+            MAX_HISTORY
+        )).fetchall()
+
+    return list(reversed(rows))
+
+
+def cari_memori(user_id, teks, exclude_ids=None):
+
+    exclude_ids = set(exclude_ids or [])
+
+    kata = list(dict.fromkeys(
+        re.findall(r"[^\W_]{3,}", teks.lower())
+    ))
+
+    if not kata:
+        return []
+
+    kata = kata[:8]
+
+    ids = []
+
+    with koneksi_db() as conn:
+
+        try:
+
+            query = " OR ".join(
+                '"' + k.replace('"', '""') + '"'
+                for k in kata
+            )
+
+            rows = conn.execute("""
+                SELECT message_id
+                FROM messages_fts
+                WHERE messages_fts MATCH ?
+                AND user_id = ?
+                ORDER BY rank
+                LIMIT 12
+            """, (
+                query,
+                str(user_id)
+            )).fetchall()
+
+            ids = [
+                int(row[0])
+                for row in rows
+            ]
+
+        except sqlite3.OperationalError:
+
+            conditions = " OR ".join(
+                ["LOWER(content) LIKE ?" for _ in kata]
+            )
+
+            params = [
+                "%" + k + "%"
+                for k in kata
+            ]
+
+            rows = conn.execute(f"""
+                SELECT id
+                FROM messages
+                WHERE user_id = ?
+                AND ({conditions})
+                ORDER BY id DESC
+                LIMIT 12
+            """, (
+                str(user_id),
+                *params
+            )).fetchall()
+
+            ids = [row[0] for row in rows]
+
+        ids = [
+            message_id
+            for message_id in ids
+            if message_id not in exclude_ids
+        ][:6]
+
+        if not ids:
+            return []
+
+        placeholders = ",".join("?" for _ in ids)
+
+        rows = conn.execute(f"""
+            SELECT id, role, content, created_at
+            FROM messages
+            WHERE id IN ({placeholders})
+            ORDER BY id ASC
+        """, ids).fetchall()
+
+    return rows
+
+
+def buat_konteks_memori(memories):
+
+    if not memories:
+        return ""
+
+    bagian = []
+
+    for _, role, content, waktu in memories:
+
+        nama = "Pengguna" if role == "user" else "Hana"
+
+        bagian.append(
+            f"[{waktu}] {nama}: {content[:1200]}"
+        )
+
+    return "\n".join(bagian)
+
+
+def backup_database():
+
+    if not os.path.exists(DB_PATH):
+        return
+
+    folder = os.path.dirname(os.path.abspath(BACKUP_PATH))
+    os.makedirs(folder, exist_ok=True)
+
+    with sqlite3.connect(DB_PATH) as source:
+
+        with sqlite3.connect(BACKUP_PATH) as destination:
+
+            source.backup(destination)
+
+    logger.info("Database backup berhasil: %s", BACKUP_PATH)
+
+
+# ==========================================
 # GEMINI CLIENT
 # ==========================================
 
@@ -181,6 +472,7 @@ configured_model = configured_model.replace("models/", "")
 MODELS = []
 
 for model in [configured_model, DEFAULT_MODEL] + FALLBACK_MODELS:
+
     if model and model not in MODELS:
         MODELS.append(model)
 
@@ -193,7 +485,6 @@ intents.message_content = True
 
 bot = discord.Client(intents=intents)
 
-history = {}
 locks = {}
 
 # ==========================================
@@ -243,11 +534,47 @@ def jenis_error(error):
 
     return "UNKNOWN"
 
+
 # ==========================================
 # GEMINI RESPONSE
 # ==========================================
 
-async def tanya_gemini(contents):
+async def tanya_gemini(contents, memory_context=""):
+
+    system_prompt = PERSONA
+
+    if memory_context:
+
+        system_prompt += """
+
+==========================================
+MEMORI JANGKA PANJANG HANA
+==========================================
+
+Di bawah ini adalah arsip percakapan lama
+dengan pengguna yang sedang berbicara.
+
+Gunakan arsip ini untuk memahami konteks,
+mengenali cerita lama, mengingat informasi,
+preferensi, nama, kejadian, dan hal yang pernah
+dibicarakan.
+
+ATURAN MEMORI:
+
+- Gunakan informasi yang relevan.
+- Perhatikan tanggal percakapan.
+- Jangan menganggap semua arsip masih terbaru.
+- Jangan mengarang informasi yang tidak ada.
+- Jangan mengulang arsip tanpa alasan.
+- Jika pengguna mengoreksi informasi lama,
+  prioritaskan informasi terbaru.
+- Jangan mengaku mengingat sesuatu jika tidak
+  ditemukan dalam arsip.
+- Jawab secara natural.
+
+ARSIP PERCAKAPAN:
+
+""" + memory_context
 
     for model in MODELS:
 
@@ -268,7 +595,7 @@ async def tanya_gemini(contents):
                         model=model,
                         contents=contents,
                         config=types.GenerateContentConfig(
-                            system_instruction=PERSONA,
+                            system_instruction=system_prompt,
                             temperature=0.8,
                             max_output_tokens=MAX_OUTPUT,
                         ),
@@ -279,7 +606,9 @@ async def tanya_gemini(contents):
                 jawaban = response.text
 
                 if jawaban and jawaban.strip():
+
                     logger.info("Gemini berhasil: %s", model)
+
                     return jawaban.strip()
 
                 logger.warning(
@@ -295,6 +624,7 @@ async def tanya_gemini(contents):
                 logger.warning("Timeout pada %s", model)
 
                 if attempt + 1 < MAX_RETRIES:
+
                     await asyncio.sleep(2 ** attempt)
                     continue
 
@@ -312,15 +642,15 @@ async def tanya_gemini(contents):
                 )
 
                 if kategori == "AUTH_ERROR":
+
                     logger.error(
                         "Periksa API KEY Gemini dan akses API."
                     )
+
                     return None
 
                 if kategori == "MODEL_UNAVAILABLE":
-                    logger.warning(
-                        "Model tidak tersedia, mencoba fallback."
-                    )
+
                     model_gagal = True
                     break
 
@@ -343,6 +673,7 @@ async def tanya_gemini(contents):
     logger.error("Semua model Gemini gagal memberikan respons.")
 
     return None
+
 
 # ==========================================
 # SPLIT DISCORD MESSAGE
@@ -367,6 +698,7 @@ def potong(teks, batas=1900):
 
     return hasil or ["..."]
 
+
 # ==========================================
 # CLEAN MENTION
 # ==========================================
@@ -383,6 +715,7 @@ def bersihkan_mention(teks):
 
     return teks.strip()
 
+
 # ==========================================
 # BOT READY
 # ==========================================
@@ -396,8 +729,11 @@ async def on_ready():
     logger.info("MODE: SWEET BESTIE")
     logger.info("MODEL UTAMA: %s", MODELS[0])
     logger.info("FALLBACK: %s", ", ".join(MODELS[1:]))
+    logger.info("DATABASE: ACTIVE")
+    logger.info("LONG TERM MEMORY: ACTIVE")
     logger.info("STATUS: SIAP MENEMANI KAMU")
     logger.info("=" * 45)
+
 
 # ==========================================
 # MESSAGE HANDLER
@@ -432,35 +768,84 @@ async def on_message(msg):
 
     async with lock:
 
-        h = history.setdefault(
-            session_id,
-            []
+        user_text = (
+            f"Nama pengguna: {msg.author.display_name}\n"
+            f"Pesan: {teks}"
         )
 
         pesan_user = types.Content(
             role="user",
             parts=[
-                types.Part.from_text(
-                    text=(
-                        f"Nama pengguna: {msg.author.display_name}\n"
-                        f"Pesan: {teks}"
-                    )
-                )
+                types.Part.from_text(text=user_text)
             ]
         )
 
-        h.append(pesan_user)
+        user_message_id = None
 
         try:
 
+            async with db_lock:
+
+                recent = ambil_riwayat(
+                    msg.author.id,
+                    msg.channel.id
+                )
+
+                recent_ids = {
+                    row[0] for row in recent
+                }
+
+                memories = cari_memori(
+                    msg.author.id,
+                    teks,
+                    exclude_ids=recent_ids
+                )
+
+                memory_context = buat_konteks_memori(
+                    memories
+                )
+
+                user_message_id = simpan_pesan(
+                    msg.author.id,
+                    msg.channel.id,
+                    "user",
+                    user_text
+                )
+
+            h = []
+
+            for _, role, content in recent:
+
+                h.append(
+                    types.Content(
+                        role=role,
+                        parts=[
+                            types.Part.from_text(text=content)
+                        ]
+                    )
+                )
+
+            h.append(pesan_user)
+
+            logger.info(
+                "User %s | Riwayat %s | Memori ditemukan %s",
+                msg.author.id,
+                len(recent),
+                len(memories)
+            )
+
             async with msg.channel.typing():
 
-                jawab = await tanya_gemini(h)
+                jawab = await tanya_gemini(
+                    h,
+                    memory_context
+                )
 
             if jawab is None:
 
-                if h and h[-1] is pesan_user:
-                    h.pop()
+                async with db_lock:
+
+                    hapus_pesan(user_message_id)
 
                 await msg.reply(
                     "Aduhh, Hana lagi mengalami gangguan sebentar 😭 "
@@ -472,24 +857,15 @@ async def on_message(msg):
 
                 return
 
-            h.append(
-                types.Content(
-                    role="model",
-                    parts=[
-                        types.Part.from_text(text=jawab)
-                    ]
+            async with db_lock:
+
+                simpan_pesan(
+                    msg.author.id,
+                    msg.channel.id,
+                    "model",
+                    jawab
                 )
-            )
 
-            # Batasi riwayat percakapan
-            while len(h) > MAX_HISTORY:
-
-                h.pop(0)
-
-                if h and h[0].role == "model":
-                    h.pop(0)
-
-            # Kirim jawaban pertama
             bagian = potong(jawab)
 
             await msg.reply(
@@ -499,7 +875,6 @@ async def on_message(msg):
                 )
             )
 
-            # Kirim bagian selanjutnya
             for b in bagian[1:]:
 
                 await msg.channel.send(
@@ -513,15 +888,19 @@ async def on_message(msg):
                 "Hana tidak memiliki izin mengirim pesan."
             )
 
-            if h and h[-1] is pesan_user:
-                h.pop()
+            if user_message_id:
+
+                async with db_lock:
+                    hapus_pesan(user_message_id)
 
         except discord.HTTPException:
 
             logger.exception("Discord HTTP error.")
 
-            if h and h[-1] is pesan_user:
-                h.pop()
+            if user_message_id:
+
+                async with db_lock:
+                    hapus_pesan(user_message_id)
 
         except Exception:
 
@@ -529,14 +908,19 @@ async def on_message(msg):
                 "Terjadi kesalahan pada message handler."
             )
 
-            if h and h[-1] is pesan_user:
-                h.pop()
+            if user_message_id:
+
+                async with db_lock:
+                    hapus_pesan(user_message_id)
+
 
 # ==========================================
 # MAIN
 # ==========================================
 
 async def main():
+
+    init_database()
 
     try:
 
@@ -549,9 +933,20 @@ async def main():
     finally:
 
         try:
+
+            async with db_lock:
+
+                backup_database()
+
+        except Exception:
+
+            logger.exception("Database backup gagal.")
+
+        try:
             await gemini.aio.aclose()
         except Exception:
             pass
+
 
 # ==========================================
 # START BOT
