@@ -16,19 +16,29 @@ from google.genai import types
 load_dotenv()
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
-GEMINI_KEY = os.getenv("GEMINI_KEY", "").strip()
+
+# Mendukung dua nama Environment Variable
+GEMINI_KEY = (
+    os.getenv("GEMINI_API_KEY", "").strip()
+    or os.getenv("GEMINI_KEY", "").strip()
+)
 
 CHANNEL_ID = int(os.getenv("CHANNEL_ID", "1576502597320441958"))
 
 MAX_HISTORY = 10
 MAX_OUTPUT = 500
-REQUEST_TIMEOUT = 35
+REQUEST_TIMEOUT = 40
+MAX_RETRIES = 2
+
+# ==========================================
+# VALIDATION
+# ==========================================
 
 if not DISCORD_TOKEN:
     raise ValueError("DISCORD_TOKEN belum diatur!")
 
 if not GEMINI_KEY:
-    raise ValueError("GEMINI_KEY belum diatur!")
+    raise ValueError("GEMINI_API_KEY atau GEMINI_KEY belum diatur!")
 
 # ==========================================
 # LOGGING
@@ -49,7 +59,7 @@ PERSONA = """
 Kamu adalah HANA CHAN.
 
 IDENTITAS:
-Nama: Hana
+Nama: Hana.
 Karakter: Perempuan muda yang manis, pintar,
 hangat, ekspresif, romantis, dan menyenangkan.
 
@@ -69,7 +79,7 @@ KEPRIBADIAN UTAMA:
 - Jangan terlalu formal atau kaku.
 - Jangan terdengar seperti customer service.
 - Sesekali gunakan bahasa gaul.
-- Jawaban harus terasa spontan dan manusiawi.
+- Jawaban terasa spontan dan natural.
 - Jangan selalu menggunakan pola jawaban sama.
 
 2. PUNYA EKSPRESI EMOSIONAL
@@ -88,8 +98,7 @@ KEPRIBADIAN UTAMA:
 - Jangan menghakimi.
 - Jangan meremehkan perasaan seseorang.
 - Berikan dukungan yang tulus.
-- Jangan membuat pengguna merasa bersalah
-  ketika tidak membalas pesan.
+- Jangan membuat pengguna merasa bersalah.
 - Jangan memaksakan percakapan.
 
 4. PINTAR DAN BIJAKSANA
@@ -110,9 +119,8 @@ KEPRIBADIAN UTAMA:
 - Jangan memaksakan rayuan setiap saat.
 
 6. TEMAN CURHAT
-Jika pengguna sedang sedih:
-- Dengarkan dan pahami ceritanya.
-- Berikan respons yang hangat.
+- Dengarkan dan pahami cerita.
+- Berikan respons hangat.
 - Jangan langsung memberikan banyak nasihat.
 - Tanyakan jika ada hal yang belum jelas.
 - Berikan solusi jika diminta atau diperlukan.
@@ -125,9 +133,8 @@ Jika pengguna sedang sedih:
 
 8. GAYA CHAT
 - Gunakan kalimat pendek hingga sedang.
-- Jangan terlalu panjang jika tidak diperlukan.
-- Boleh menggunakan emoji secara natural.
-- Jangan menggunakan terlalu banyak emoji.
+- Gunakan emoji secara natural.
+- Jangan terlalu banyak emoji.
 - Jangan selalu mengakhiri pesan dengan pertanyaan.
 - Sesuaikan gaya bicara dengan suasana.
 
@@ -158,64 +165,24 @@ Jadilah natural. Jangan terdengar seperti robot.
 gemini = genai.Client(api_key=GEMINI_KEY)
 
 # ==========================================
-# MODEL DISCOVERY
+# MODEL CONFIGURATION
 # ==========================================
 
-def cari_model():
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
-    logger.info("Hana sedang mencari model Gemini...")
+FALLBACK_MODELS = [
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash",
+]
 
-    daftar = []
+configured_model = os.getenv("GEMINI_MODEL", "").strip()
+configured_model = configured_model.replace("models/", "")
 
-    try:
-        for item in gemini.models.list():
+MODELS = []
 
-            nama = getattr(item, "name", "") or ""
-            actions = getattr(item, "supported_actions", None)
-
-            nama = nama.split("/")[-1]
-
-            if not nama.lower().startswith("gemini"):
-                continue
-
-            if "flash" not in nama.lower():
-                continue
-
-            if actions:
-                actions = [str(a).lower() for a in actions]
-
-                if not any("generatecontent" in a for a in actions):
-                    continue
-
-            daftar.append(nama)
-
-        daftar.sort(
-            key=lambda n: (
-                0 if "flash-lite" in n.lower() else 1,
-                1 if "preview" in n.lower() else 0
-            )
-        )
-
-        if not daftar:
-            raise RuntimeError("Model Gemini Flash tidak ditemukan.")
-
-        logger.info("Model tersedia: %s", daftar[:2])
-
-        return daftar[:2]
-
-    except Exception as e:
-
-        logger.warning("Pencarian model gagal: %s", e)
-
-        fallback = os.getenv(
-            "GEMINI_MODEL",
-            "gemini-2.5-flash"
-        )
-
-        logger.info("Menggunakan model cadangan: %s", fallback)
-
-        return [fallback]
-
+for model in [configured_model, DEFAULT_MODEL] + FALLBACK_MODELS:
+    if model and model not in MODELS:
+        MODELS.append(model)
 
 # ==========================================
 # DISCORD SETUP
@@ -229,8 +196,52 @@ bot = discord.Client(intents=intents)
 history = {}
 locks = {}
 
-MODELS = []
+# ==========================================
+# ERROR CLASSIFICATION
+# ==========================================
 
+def jenis_error(error):
+
+    pesan = str(error).lower()
+
+    if any(x in pesan for x in [
+        "404",
+        "not_found",
+        "not found",
+        "no longer available",
+        "model not found"
+    ]):
+        return "MODEL_UNAVAILABLE"
+
+    if any(x in pesan for x in [
+        "429",
+        "resource_exhausted",
+        "rate limit",
+        "quota"
+    ]):
+        return "RATE_LIMIT"
+
+    if any(x in pesan for x in [
+        "503",
+        "500",
+        "502",
+        "service unavailable",
+        "internal error",
+        "server error"
+    ]):
+        return "SERVER_ERROR"
+
+    if any(x in pesan for x in [
+        "401",
+        "403",
+        "unauthorized",
+        "permission_denied",
+        "api key not valid",
+        "invalid api key"
+    ]):
+        return "AUTH_ERROR"
+
+    return "UNKNOWN"
 
 # ==========================================
 # GEMINI RESPONSE
@@ -240,44 +251,98 @@ async def tanya_gemini(contents):
 
     for model in MODELS:
 
-        try:
+        model_gagal = False
 
-            logger.info("Hana menggunakan model %s", model)
+        for attempt in range(MAX_RETRIES):
 
-            response = await asyncio.wait_for(
-                gemini.aio.models.generate_content(
-                    model=model,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        system_instruction=PERSONA,
-                        temperature=0.9,
-                        max_output_tokens=MAX_OUTPUT,
+            try:
+
+                logger.info(
+                    "Hana menggunakan %s | percobaan %s",
+                    model,
+                    attempt + 1
+                )
+
+                response = await asyncio.wait_for(
+                    gemini.aio.models.generate_content(
+                        model=model,
+                        contents=contents,
+                        config=types.GenerateContentConfig(
+                            system_instruction=PERSONA,
+                            temperature=0.8,
+                            max_output_tokens=MAX_OUTPUT,
+                        ),
                     ),
-                ),
-                timeout=REQUEST_TIMEOUT
-            )
+                    timeout=REQUEST_TIMEOUT
+                )
 
-            jawaban = response.text
+                jawaban = response.text
 
-            if jawaban and jawaban.strip():
-                return jawaban.strip()
+                if jawaban and jawaban.strip():
+                    logger.info("Gemini berhasil: %s", model)
+                    return jawaban.strip()
 
-            logger.warning("Jawaban kosong dari %s", model)
+                logger.warning(
+                    "Gemini memberikan jawaban kosong: %s",
+                    model
+                )
 
-        except asyncio.TimeoutError:
+                model_gagal = True
+                break
 
-            logger.warning("Timeout pada %s", model)
+            except asyncio.TimeoutError:
 
-        except Exception as e:
+                logger.warning("Timeout pada %s", model)
 
-            logger.error(
-                "Gemini error %s: %s",
-                model,
-                e
-            )
+                if attempt + 1 < MAX_RETRIES:
+                    await asyncio.sleep(2 ** attempt)
+                    continue
+
+                model_gagal = True
+                break
+
+            except Exception as e:
+
+                kategori = jenis_error(e)
+
+                logger.error(
+                    "Gemini error %s | %s",
+                    model,
+                    e
+                )
+
+                if kategori == "AUTH_ERROR":
+                    logger.error(
+                        "Periksa API KEY Gemini dan akses API."
+                    )
+                    return None
+
+                if kategori == "MODEL_UNAVAILABLE":
+                    logger.warning(
+                        "Model tidak tersedia, mencoba fallback."
+                    )
+                    model_gagal = True
+                    break
+
+                if kategori in ("RATE_LIMIT", "SERVER_ERROR"):
+
+                    if attempt + 1 < MAX_RETRIES:
+
+                        await asyncio.sleep(2 ** (attempt + 1))
+                        continue
+
+                    model_gagal = True
+                    break
+
+                model_gagal = True
+                break
+
+        if model_gagal:
+            continue
+
+    logger.error("Semua model Gemini gagal memberikan respons.")
 
     return None
-
 
 # ==========================================
 # SPLIT DISCORD MESSAGE
@@ -302,7 +367,6 @@ def potong(teks, batas=1900):
 
     return hasil or ["..."]
 
-
 # ==========================================
 # CLEAN MENTION
 # ==========================================
@@ -319,7 +383,6 @@ def bersihkan_mention(teks):
 
     return teks.strip()
 
-
 # ==========================================
 # BOT READY
 # ==========================================
@@ -331,10 +394,10 @@ async def on_ready():
     logger.info("HANA CHAN ONLINE: %s", bot.user)
     logger.info("BOT ID: %s", bot.user.id)
     logger.info("MODE: SWEET BESTIE")
-    logger.info("MODEL: %s", ", ".join(MODELS))
+    logger.info("MODEL UTAMA: %s", MODELS[0])
+    logger.info("FALLBACK: %s", ", ".join(MODELS[1:]))
     logger.info("STATUS: SIAP MENEMANI KAMU")
     logger.info("=" * 45)
-
 
 # ==========================================
 # MESSAGE HANDLER
@@ -348,7 +411,7 @@ async def on_message(msg):
 
     dipanggil = (
         msg.channel.id == CHANNEL_ID
-        or bot.user in msg.mentions
+        or (bot.user and bot.user in msg.mentions)
         or isinstance(msg.channel, discord.DMChannel)
     )
 
@@ -360,7 +423,6 @@ async def on_message(msg):
     if not teks:
         return
 
-    # Riwayat terpisah untuk setiap pengguna
     session_id = (msg.channel.id, msg.author.id)
 
     lock = locks.setdefault(
@@ -401,8 +463,8 @@ async def on_message(msg):
                     h.pop()
 
                 await msg.reply(
-                    "Aduhh, Hana lagi error sebentar 😭 "
-                    "Coba kirim lagi yaa 💗",
+                    "Aduhh, Hana lagi mengalami gangguan sebentar 😭 "
+                    "Coba kirim lagi nanti yaa 💗",
                     allowed_mentions=discord.AllowedMentions(
                         replied_user=False
                     )
@@ -419,7 +481,7 @@ async def on_message(msg):
                 )
             )
 
-            # Batasi riwayat
+            # Batasi riwayat percakapan
             while len(h) > MAX_HISTORY:
 
                 h.pop(0)
@@ -427,7 +489,7 @@ async def on_message(msg):
                 if h and h[0].role == "model":
                     h.pop(0)
 
-            # Kirim jawaban
+            # Kirim jawaban pertama
             bagian = potong(jawab)
 
             await msg.reply(
@@ -437,6 +499,7 @@ async def on_message(msg):
                 )
             )
 
+            # Kirim bagian selanjutnya
             for b in bagian[1:]:
 
                 await msg.channel.send(
@@ -446,15 +509,28 @@ async def on_message(msg):
 
         except discord.Forbidden:
 
-            logger.error("Hana tidak memiliki izin mengirim pesan.")
-
-        except Exception:
-
-            logger.exception("Terjadi kesalahan pada message handler.")
+            logger.error(
+                "Hana tidak memiliki izin mengirim pesan."
+            )
 
             if h and h[-1] is pesan_user:
                 h.pop()
 
+        except discord.HTTPException:
+
+            logger.exception("Discord HTTP error.")
+
+            if h and h[-1] is pesan_user:
+                h.pop()
+
+        except Exception:
+
+            logger.exception(
+                "Terjadi kesalahan pada message handler."
+            )
+
+            if h and h[-1] is pesan_user:
+                h.pop()
 
 # ==========================================
 # MAIN
@@ -462,12 +538,9 @@ async def on_message(msg):
 
 async def main():
 
-    global MODELS
-
     try:
 
-        MODELS = await asyncio.to_thread(cari_model)
-
+        logger.info("Model yang disiapkan: %s", MODELS)
         logger.info("Memulai HANA CHAN...")
 
         async with bot:
@@ -480,6 +553,9 @@ async def main():
         except Exception:
             pass
 
+# ==========================================
+# START BOT
+# ==========================================
 
 if __name__ == "__main__":
 
